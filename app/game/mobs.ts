@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { BlockType, isSolid, CHUNK_HEIGHT } from './voxel';
 import type { World } from './world';
+import * as Audio from './audio';
 
 // ---- Mob Types ----
 export enum MobType {
@@ -228,6 +229,7 @@ export class Mob {
   hurtTimer = 0;
   fuseTimer = 0;
   angered = false; // for zombie pigman
+  ambientSoundTimer = 3 + Math.random() * 8;
 
   constructor(type: MobType, position: THREE.Vector3) {
     this.type = type;
@@ -241,11 +243,23 @@ export class Mob {
     this.stateTimer = 1 + Math.random() * 3;
   }
 
+  private get soundName(): string {
+    switch (this.type) {
+      case MobType.Pig: return 'pig';
+      case MobType.Zombie: return 'zombie';
+      case MobType.Creeper: return 'creeper';
+      case MobType.ZombiePigman: return 'zombie';
+    }
+  }
+
   takeDamage(amount: number): void {
     this.health -= amount;
     this.hurtTimer = 0.3;
     if (this.health <= 0) {
       this.dead = true;
+      Audio.playMobDeath(this.soundName);
+    } else {
+      Audio.playMobHurt(this.soundName);
     }
     // Zombie pigmen become hostile when hit
     if (this.type === MobType.ZombiePigman) {
@@ -259,6 +273,17 @@ export class Mob {
 
     this.hurtTimer = Math.max(0, this.hurtTimer - dt);
     this.stateTimer -= dt;
+
+    // Ambient mob sounds
+    this.ambientSoundTimer -= dt;
+    if (this.ambientSoundTimer <= 0) {
+      this.ambientSoundTimer = 5 + Math.random() * 12;
+      switch (this.type) {
+        case MobType.Pig: Audio.playPigOink(); break;
+        case MobType.Zombie: case MobType.ZombiePigman: Audio.playZombieGroan(); break;
+        case MobType.Creeper: break; // creepers are silent
+      }
+    }
 
     const distToPlayer = this.position.distanceTo(playerPos);
     const isHostile = this.def.hostile || (this.type === MobType.ZombiePigman && this.angered);
@@ -309,6 +334,7 @@ export class Mob {
       this.fuseTimer = 1.5;
       this.velocity.x = 0;
       this.velocity.z = 0;
+      Audio.playCreeperHiss();
       return;
     }
 
@@ -494,6 +520,7 @@ export class MobManager {
 
       // Creeper explosion
       if (mob.type === MobType.Creeper && mob.dead && mob.fuseTimer <= 0 && mob.state === 'fuse') {
+        Audio.playExplosion();
         const dist = mob.position.distanceTo(playerPos);
         if (dist < 5) {
           playerDamage += Math.floor(mob.def.damage * (1 - dist / 5));

@@ -7,9 +7,9 @@ import { Player, raycast } from './player';
 import { MobManager } from './mobs';
 import { ItemManager, getHardness } from './items';
 import * as Audio from './audio';
+import { Inventory, type InventorySlot, HOTBAR_SIZE } from './inventory';
 import {
   createTextureAtlas,
-  HOTBAR_BLOCKS,
   BLOCK_NAMES,
   BlockType,
   getBlockColor,
@@ -27,6 +27,11 @@ export default function Game() {
   const [hurtFlash, setHurtFlash] = useState(false);
   const [miningProgress, setMiningProgress] = useState(0);
   const [inventoryCounts, setInventoryCounts] = useState<Record<number, number>>({});
+  const [inventoryOpen, setInventoryOpen] = useState(false);
+  const [heldItem, setHeldItem] = useState<InventorySlot | null>(null);
+  const [invSnapshot, setInvSnapshot] = useState<(InventorySlot | null)[]>(new Array(36).fill(null));
+  const [craftSnapshot, setCraftSnapshot] = useState<(InventorySlot | null)[]>(new Array(4).fill(null));
+  const [craftResult, setCraftResult] = useState<InventorySlot | null>(null);
   const gameRef = useRef<{
     renderer: THREE.WebGLRenderer;
     scene: THREE.Scene;
@@ -42,6 +47,7 @@ export default function Game() {
     miningOverlay: THREE.Mesh;
     mining: { active: boolean; blockX: number; blockY: number; blockZ: number; blockType: number; progress: number; hardness: number };
     leftMouseDown: boolean;
+    inventoryOpen: boolean;
     animId: number;
     disposed: boolean;
     currentDimension: 'overworld' | 'nether';
@@ -59,7 +65,57 @@ export default function Game() {
     const scene = new THREE.Scene();
     const fogColor = new THREE.Color('#87CEEB');
     scene.fog = new THREE.Fog(fogColor, 60, 140);
-    scene.background = fogColor;
+    scene.background = new THREE.Color('#000000');
+
+    // Sky dome with gradient shader
+    const skyUniforms = {
+      uZenith: { value: new THREE.Color('#87CEEB') },
+      uHorizon: { value: new THREE.Color('#87CEEB') },
+      uSunDir: { value: new THREE.Vector3(0.5, 0.2, 0.0).normalize() },
+      uSunColor: { value: new THREE.Color('#fff4e0') },
+      uSunIntensity: { value: 0.0 },
+    };
+    const skyMat = new THREE.ShaderMaterial({
+      uniforms: skyUniforms,
+      vertexShader: `
+        varying vec3 vWorldPos;
+        void main() {
+          vWorldPos = normalize(position);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uZenith;
+        uniform vec3 uHorizon;
+        uniform vec3 uSunDir;
+        uniform vec3 uSunColor;
+        uniform float uSunIntensity;
+        varying vec3 vWorldPos;
+        void main() {
+          vec3 dir = normalize(vWorldPos);
+          // Smooth gradient from below horizon through horizon to zenith
+          // Map y from [-1,1] to [0,1] with bias toward horizon
+          float y = dir.y;
+          // Below horizon fades to darker horizon color smoothly
+          float aboveHorizon = smoothstep(-0.08, 0.02, y);
+          // Zenith blend - how much of zenith color vs horizon
+          float zenithBlend = pow(max(y, 0.0), 0.45);
+          vec3 sky = mix(uHorizon, uZenith, zenithBlend);
+          // Darken below horizon smoothly
+          vec3 belowColor = uHorizon * 0.35;
+          sky = mix(belowColor, sky, aboveHorizon);
+          // Sun glow near sun direction
+          float sunDot = max(dot(dir, uSunDir), 0.0);
+          float sunGlow = pow(sunDot, 6.0) * 0.5 + pow(sunDot, 48.0) * 1.5;
+          sky += uSunColor * sunGlow * uSunIntensity;
+          gl_FragColor = vec4(sky, 1.0);
+        }
+      `,
+      side: THREE.BackSide,
+      depthWrite: false,
+    });
+    const skyDome = new THREE.Mesh(new THREE.SphereGeometry(180, 32, 16), skyMat);
+    scene.add(skyDome);
 
     // Camera
     const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 200);
@@ -155,6 +211,32 @@ export default function Game() {
     portalLight.position.set(portalX + 2, portalY + 2.5, portalZ);
     scene.add(portalLight);
 
+    // First-person arm (right hand only, like MC)
+    // In MC the held block is big and prominent, arm is just supporting it
+    const armGroup = new THREE.Group();
+    // Arm (skin-colored, thin)
+    const armMesh = new THREE.Mesh(
+      new THREE.BoxGeometry(0.04, 0.18, 0.04),
+      new THREE.MeshLambertMaterial({ color: '#C49A6C' }),
+    );
+    armMesh.position.set(0, -0.12, 0);
+    armGroup.add(armMesh);
+    // Held block - big and chunky like MC
+    const heldBlockMesh = new THREE.Mesh(
+      new THREE.BoxGeometry(0.12, 0.12, 0.12),
+      new THREE.MeshLambertMaterial({ color: '#4a8c2a' }),
+    );
+    heldBlockMesh.position.set(0, 0.02, -0.02);
+    // Slight tilt so you see the top and side faces
+    heldBlockMesh.rotation.set(0.2, 0.45, 0);
+    armGroup.add(heldBlockMesh);
+    armGroup.position.set(0.28, -0.22, -0.38);
+    armGroup.rotation.set(-0.3, -0.15, 0.1);
+    camera.add(armGroup);
+    scene.add(camera);
+    let armSwing = 0;
+    let armBob = 0;
+
     // Block highlight wireframe
     const highlightGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(1.001, 1.001, 1.001));
     const highlightMat = new THREE.LineBasicMaterial({ color: 0x000000, linewidth: 2 });
@@ -182,10 +264,16 @@ export default function Game() {
     miningOverlay.renderOrder = 1;
     scene.add(miningOverlay);
 
-    // Give player some starting blocks
-    player.addItem(BlockType.Dirt, 32);
-    player.addItem(BlockType.Cobblestone, 32);
-    player.addItem(BlockType.OakPlanks, 16);
+    // Give player starting inventory in hotbar slots
+    player.inventory.slots[0] = { blockType: BlockType.Grass, count: 32 };
+    player.inventory.slots[1] = { blockType: BlockType.Dirt, count: 64 };
+    player.inventory.slots[2] = { blockType: BlockType.Stone, count: 64 };
+    player.inventory.slots[3] = { blockType: BlockType.OakLog, count: 32 };
+    player.inventory.slots[4] = { blockType: BlockType.OakPlanks, count: 32 };
+    player.inventory.slots[5] = { blockType: BlockType.Cobblestone, count: 64 };
+    player.inventory.slots[6] = { blockType: BlockType.Sand, count: 32 };
+    player.inventory.slots[7] = { blockType: BlockType.Glass, count: 16 };
+    player.inventory.slots[8] = { blockType: BlockType.OakLeaves, count: 16 };
 
     const state = {
       renderer,
@@ -201,6 +289,7 @@ export default function Game() {
       miningOverlay,
       mining: { active: false, blockX: 0, blockY: 0, blockZ: 0, blockType: 0, progress: 0, hardness: 1 },
       leftMouseDown: false,
+      inventoryOpen: false,
       portalLight,
       animId: 0,
       disposed: false,
@@ -218,21 +307,22 @@ export default function Game() {
     let gameActive = false; // becomes true after first click
 
     const onMouseMove = (e: MouseEvent) => {
-      // Camera look: works with pointer lock OR while any mouse button is held
-      if (isPointerLocked || (gameActive && mouseButtonsDown > 0)) {
+      // Camera look: works with pointer lock OR while any mouse button is held (not in inventory)
+      if (!state.inventoryOpen && (isPointerLocked || (gameActive && mouseButtonsDown > 0))) {
         player.handleMouseMove(e.movementX, e.movementY);
         mouseMoveAccum += Math.abs(e.movementX) + Math.abs(e.movementY);
       }
     };
 
     const doAttackOrStartMine = () => {
+      armSwing = 1; // trigger swing animation
       const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion).normalize();
 
       // Try to hit a mob first (instant)
       const hitMob = state.mobManager.hitMob(camera.position, dir, 5);
       if (hitMob) {
         hitMob.takeDamage(4);
-        Audio.playBlockBreak(); // hit sound
+        Audio.playHitEntity();
         const kb = new THREE.Vector3().subVectors(hitMob.position, player.position).normalize();
         hitMob.velocity.x += kb.x * 6;
         hitMob.velocity.y += 4;
@@ -247,6 +337,7 @@ export default function Game() {
     };
 
     const doPlaceBlock = () => {
+      armSwing = 0.6;
       const w = state.currentWorld;
       const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion).normalize();
       const hit = raycast(camera.position, dir, 7, w);
@@ -267,9 +358,10 @@ export default function Game() {
 
       if (inPlayer) return;
 
-      const blockType = HOTBAR_BLOCKS[player.selectedSlot];
+      const blockType = player.inventory.getHotbarBlock(player.selectedSlot);
+      if (blockType === BlockType.Air) return;
       // In fly mode, infinite blocks. Otherwise need inventory.
-      if (!player.flying && !player.removeItem(blockType)) return;
+      if (!player.flying && !player.inventory.removeFromSlot(player.selectedSlot)) return;
       w.setBlock(px, py, pz, blockType);
       Audio.playBlockPlace();
     };
@@ -312,13 +404,36 @@ export default function Game() {
       }
     };
 
+    const syncInventoryUI = () => {
+      setInvSnapshot([...player.inventory.slots]);
+      setCraftSnapshot([...player.inventory.craftGrid]);
+      setCraftResult(player.inventory.craftResult ? { ...player.inventory.craftResult } : null);
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (gameActive) {
         e.preventDefault();
       }
-      player.handleKeyDown(e.key);
-      if (e.key >= '1' && e.key <= '9') {
-        setSelectedSlot(parseInt(e.key) - 1);
+      // E key toggles inventory
+      if (e.key === 'e' || e.key === 'E') {
+        state.inventoryOpen = !state.inventoryOpen;
+        if (!state.inventoryOpen) {
+          // Closing: return held item and craft items to inventory
+          setHeldItem(prev => {
+            if (prev) player.inventory.addItem(prev.blockType, prev.count);
+            return null;
+          });
+          player.inventory.returnCraftItems();
+        }
+        syncInventoryUI();
+        setInventoryOpen(state.inventoryOpen);
+        return;
+      }
+      if (!state.inventoryOpen) {
+        player.handleKeyDown(e.key);
+        if (e.key >= '1' && e.key <= '9') {
+          setSelectedSlot(parseInt(e.key) - 1);
+        }
       }
     };
 
@@ -364,6 +479,48 @@ export default function Game() {
     let chunkTimer = 0;
     let footstepTimer = 0;
     let wasOnGround = false;
+
+    // Day/night cycle - full cycle = 600s (10 min), starts at sunset
+    const DAY_CYCLE = 600;
+    let dayTime = DAY_CYCLE * 0.68; // start at golden hour, heading into sunset
+    // Color stops for sky gradient through the day
+    // zenith = top of sky, horizon = bottom edge of sky, fog = terrain fog color
+    const skyColors = [
+      { t: 0.0, zenith: '#050510', horizon: '#0a0a18', fog: '#080818', sunColor: '#223', sunGlow: 0.0, ambI: 0.1, sunI: 0.0, hemiI: 0.04 },
+      { t: 0.2, zenith: '#0c0a20', horizon: '#1a1530', fog: '#12102a', sunColor: '#442', sunGlow: 0.0, ambI: 0.12, sunI: 0.02, hemiI: 0.06 },
+      { t: 0.25, zenith: '#2a3560', horizon: '#dd7730', fog: '#b06030', sunColor: '#ff8833', sunGlow: 0.8, ambI: 0.3, sunI: 0.35, hemiI: 0.15 },
+      { t: 0.3, zenith: '#5588bb', horizon: '#e8aa66', fog: '#c09060', sunColor: '#ffd8a0', sunGlow: 0.5, ambI: 0.45, sunI: 0.55, hemiI: 0.22 },
+      { t: 0.38, zenith: '#5599cc', horizon: '#87CEEB', fog: '#87CEEB', sunColor: '#fff4e0', sunGlow: 0.2, ambI: 0.6, sunI: 0.8, hemiI: 0.3 },
+      { t: 0.62, zenith: '#5599cc', horizon: '#87CEEB', fog: '#87CEEB', sunColor: '#fff4e0', sunGlow: 0.2, ambI: 0.6, sunI: 0.8, hemiI: 0.3 },
+      { t: 0.7, zenith: '#3a70aa', horizon: '#e8a050', fog: '#c88850', sunColor: '#ffbb66', sunGlow: 0.6, ambI: 0.5, sunI: 0.6, hemiI: 0.25 },
+      { t: 0.76, zenith: '#1a2855', horizon: '#ee4411', fog: '#cc4420', sunColor: '#ff4400', sunGlow: 1.0, ambI: 0.35, sunI: 0.5, hemiI: 0.18 },
+      { t: 0.82, zenith: '#10102a', horizon: '#662244', fog: '#301540', sunColor: '#993355', sunGlow: 0.4, ambI: 0.18, sunI: 0.12, hemiI: 0.08 },
+      { t: 0.88, zenith: '#0c0a20', horizon: '#1a1530', fog: '#12102a', sunColor: '#332', sunGlow: 0.0, ambI: 0.12, sunI: 0.03, hemiI: 0.06 },
+      { t: 1.0, zenith: '#050510', horizon: '#0a0a18', fog: '#080818', sunColor: '#223', sunGlow: 0.0, ambI: 0.1, sunI: 0.0, hemiI: 0.04 },
+    ];
+    const lerpColor = (a: string, b: string, f: number) => {
+      const ca = new THREE.Color(a), cb = new THREE.Color(b);
+      return ca.lerp(cb, f);
+    };
+    const getDayLighting = (t: number) => {
+      let lo = skyColors[0], hi = skyColors[1];
+      for (let i = 0; i < skyColors.length - 1; i++) {
+        if (t >= skyColors[i].t && t <= skyColors[i + 1].t) {
+          lo = skyColors[i]; hi = skyColors[i + 1]; break;
+        }
+      }
+      const f = (t - lo.t) / (hi.t - lo.t || 1);
+      return {
+        zenith: lerpColor(lo.zenith, hi.zenith, f),
+        horizon: lerpColor(lo.horizon, hi.horizon, f),
+        fog: lerpColor(lo.fog, hi.fog, f),
+        sunColor: lerpColor(lo.sunColor, hi.sunColor, f),
+        sunGlow: lo.sunGlow + (hi.sunGlow - lo.sunGlow) * f,
+        ambI: lo.ambI + (hi.ambI - lo.ambI) * f,
+        sunI: lo.sunI + (hi.sunI - lo.sunI) * f,
+        hemiI: lo.hemiI + (hi.hemiI - lo.hemiI) * f,
+      };
+    };
 
     const loop = (time: number) => {
       if (state.disposed) return;
@@ -470,12 +627,8 @@ export default function Game() {
         setMiningProgress(state.mining.progress);
       }
 
-      // Update inventory counts for HUD
-      const counts: Record<number, number> = {};
-      for (const bt of HOTBAR_BLOCKS) {
-        counts[bt] = player.getItemCount(bt);
-      }
-      setInventoryCounts(counts);
+      // Sync inventory snapshots for UI
+      setInvSnapshot([...player.inventory.slots]);
 
       // Portal cooldown
       if (state.portalCooldown > 0) state.portalCooldown -= dt;
@@ -506,6 +659,7 @@ export default function Game() {
           const netherFog = new THREE.Color('#1a0505');
           scene.fog = new THREE.Fog(netherFog, 15, 80);
           scene.background = netherFog;
+          skyDome.visible = false;
           ambient.intensity = 0.35;
           sun.intensity = 0.1;
           hemi.intensity = 0.1;
@@ -530,13 +684,13 @@ export default function Game() {
           player.position.set(op.x, op.y, op.z);
           player.velocity.set(0, 0, 0);
 
-          // Restore atmosphere
-          const skyColor = new THREE.Color('#87CEEB');
-          scene.fog = new THREE.Fog(skyColor, 60, 140);
-          scene.background = skyColor;
-          ambient.intensity = 0.6;
-          sun.intensity = 0.8;
-          hemi.intensity = 0.3;
+          // Restore atmosphere - let the day/night cycle handle colors
+          const curLighting = getDayLighting(dayTime / DAY_CYCLE);
+          scene.fog = new THREE.Fog(curLighting.fog, 60, 140);
+          ambient.intensity = curLighting.ambI;
+          sun.intensity = curLighting.sunI;
+          hemi.intensity = curLighting.hemiI;
+          skyDome.visible = true;
 
           // Move portal light to overworld portal
           state.portalLight.position.set(op.x, op.y + 1, op.z);
@@ -569,6 +723,63 @@ export default function Game() {
         highlightMesh.visible = true;
       } else {
         highlightMesh.visible = false;
+      }
+
+      // Arm animation
+      const isMoving = player.keys['w'] || player.keys['a'] || player.keys['s'] || player.keys['d'];
+      if (isMoving && player.onGround) {
+        armBob += dt * (player.keys['shift'] ? 12 : 8);
+      } else {
+        armBob *= 0.9;
+      }
+      // Continuous swing while mining
+      if (state.leftMouseDown && state.mining.active) {
+        armSwing = Math.abs(Math.sin(time * 0.01)) * 0.4;
+      } else {
+        armSwing = Math.max(0, armSwing - dt * 8);
+      }
+      // Apply to arm
+      const bobX = Math.sin(armBob) * 0.008;
+      const bobY = Math.abs(Math.cos(armBob)) * 0.01;
+      armGroup.position.set(0.28 + bobX, -0.22 + bobY, -0.38);
+      armGroup.rotation.z = 0.1 + armSwing * 0.25;
+      armGroup.rotation.x = -0.3 - armSwing * 0.4;
+
+      // Update held block color
+      const hbType = player.inventory.getHotbarBlock(player.selectedSlot);
+      if (hbType !== BlockType.Air) {
+        (heldBlockMesh.material as THREE.MeshLambertMaterial).color.set(getBlockColor(hbType));
+        heldBlockMesh.visible = true;
+      } else {
+        heldBlockMesh.visible = false;
+      }
+      armGroup.visible = !state.inventoryOpen;
+
+      // Day/night cycle (overworld only)
+      if (state.currentDimension === 'overworld') {
+        dayTime = (dayTime + dt) % DAY_CYCLE;
+        const t = dayTime / DAY_CYCLE;
+        const lighting = getDayLighting(t);
+
+        (scene.fog as THREE.Fog).color.copy(lighting.fog);
+        ambient.intensity = lighting.ambI;
+        sun.intensity = lighting.sunI;
+        sun.color.copy(lighting.sunColor);
+        hemi.intensity = lighting.hemiI;
+
+        // Sun orbits across the sky
+        const sunAngle = t * Math.PI * 2 - Math.PI * 0.5;
+        const sunX = Math.cos(sunAngle);
+        const sunY = Math.sin(sunAngle);
+        sun.position.set(sunX * 200, sunY * 200, 50);
+
+        // Update sky dome
+        skyUniforms.uZenith.value.copy(lighting.zenith);
+        skyUniforms.uHorizon.value.copy(lighting.horizon);
+        skyUniforms.uSunDir.value.set(sunX, Math.max(sunY, -0.1), 0).normalize();
+        skyUniforms.uSunColor.value.copy(lighting.sunColor);
+        skyUniforms.uSunIntensity.value = lighting.sunGlow;
+        skyDome.position.copy(camera.position);
       }
 
       renderer.render(scene, camera);
@@ -724,8 +935,181 @@ export default function Game() {
         </div>
       )}
 
+      {/* Inventory overlay */}
+      {inventoryOpen && locked && (
+        <div style={{
+          position: 'fixed', inset: 0,
+          background: 'rgba(0,0,0,0.7)',
+          display: 'flex', alignItems: 'center', justifyContent: 'center',
+          zIndex: 30, cursor: 'default',
+        }}
+        onClick={(e) => e.stopPropagation()}
+        >
+          <div style={{
+            background: '#2a2a2e',
+            borderRadius: 6,
+            padding: 16,
+            display: 'flex',
+            gap: 24,
+            border: '1px solid rgba(255,255,255,0.1)',
+          }}>
+            {/* Main inventory grid */}
+            <div>
+              <div style={{ color: 'rgba(255,255,255,0.4)', fontSize: 11, marginBottom: 8 }}>Inventory</div>
+              {/* Storage rows (slots 9-35) */}
+              {[0, 1, 2].map(row => (
+                <div key={row} style={{ display: 'flex', gap: 2, marginBottom: 2 }}>
+                  {Array.from({ length: 9 }, (_, col) => {
+                    const idx = 9 + row * 9 + col;
+                    const slot = invSnapshot[idx];
+                    return (
+                      <div key={idx} onClick={() => {
+                        const inv = gameRef.current?.player.inventory;
+                        if (!inv) return;
+                        const result = inv.clickSlot(heldItem, 'inv', idx);
+                        if (result.changed) {
+                          setHeldItem(result.newHeld);
+                          setInvSnapshot([...inv.slots]);
+                        }
+                      }} style={{
+                        width: 38, height: 38, borderRadius: 3,
+                        border: '1px solid rgba(255,255,255,0.1)',
+                        background: 'rgba(0,0,0,0.3)',
+                        display: 'flex', alignItems: 'center', justifyContent: 'center',
+                        cursor: 'pointer', position: 'relative',
+                      }}>
+                        {slot && (
+                          <>
+                            <div style={{ width: 24, height: 24, borderRadius: 2, background: getBlockColor(slot.blockType),
+                              boxShadow: 'inset -1px -1px 0 rgba(0,0,0,0.3), inset 1px 1px 0 rgba(255,255,255,0.1)' }} />
+                            {slot.count > 1 && <div style={{ position: 'absolute', bottom: 1, right: 3, fontSize: 9, color: 'white', textShadow: '0 1px 2px #000', fontWeight: 600 }}>{slot.count}</div>}
+                          </>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ))}
+              {/* Hotbar row (slots 0-8) with separator */}
+              <div style={{ borderTop: '1px solid rgba(255,255,255,0.15)', marginTop: 6, paddingTop: 6, display: 'flex', gap: 2 }}>
+                {Array.from({ length: 9 }, (_, i) => {
+                  const slot = invSnapshot[i];
+                  return (
+                    <div key={i} onClick={() => {
+                      const inv = gameRef.current?.player.inventory;
+                      if (!inv) return;
+                      const result = inv.clickSlot(heldItem, 'inv', i);
+                      if (result.changed) {
+                        setHeldItem(result.newHeld);
+                        setInvSnapshot([...inv.slots]);
+                      }
+                    }} style={{
+                      width: 38, height: 38, borderRadius: 3,
+                      border: i === selectedSlot ? '2px solid white' : '1px solid rgba(255,255,255,0.15)',
+                      background: i === selectedSlot ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.3)',
+                      display: 'flex', alignItems: 'center', justifyContent: 'center',
+                      cursor: 'pointer', position: 'relative',
+                    }}>
+                      {slot && (
+                        <>
+                          <div style={{ width: 24, height: 24, borderRadius: 2, background: getBlockColor(slot.blockType),
+                            boxShadow: 'inset -1px -1px 0 rgba(0,0,0,0.3), inset 1px 1px 0 rgba(255,255,255,0.1)' }} />
+                          {slot.count > 1 && <div style={{ position: 'absolute', bottom: 1, right: 3, fontSize: 9, color: 'white', textShadow: '0 1px 2px #000', fontWeight: 600 }}>{slot.count}</div>}
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Crafting area */}
+            <div>
+              <div style={{ color: 'rgba(255,255,255,0.4)', fontSize: 11, marginBottom: 8 }}>Crafting</div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                {/* 2x2 grid */}
+                <div>
+                  {[0, 1].map(row => (
+                    <div key={row} style={{ display: 'flex', gap: 2, marginBottom: 2 }}>
+                      {[0, 1].map(col => {
+                        const idx = row * 2 + col;
+                        const slot = craftSnapshot[idx];
+                        return (
+                          <div key={idx} onClick={() => {
+                            const inv = gameRef.current?.player.inventory;
+                            if (!inv) return;
+                            const result = inv.clickSlot(heldItem, 'craft', idx);
+                            if (result.changed) {
+                              setHeldItem(result.newHeld);
+                              setCraftSnapshot([...inv.craftGrid]);
+                              setCraftResult(inv.craftResult ? { ...inv.craftResult } : null);
+                              setInvSnapshot([...inv.slots]);
+                            }
+                          }} style={{
+                            width: 38, height: 38, borderRadius: 3,
+                            border: '1px solid rgba(255,255,255,0.15)',
+                            background: 'rgba(60,40,20,0.3)',
+                            display: 'flex', alignItems: 'center', justifyContent: 'center',
+                            cursor: 'pointer', position: 'relative',
+                          }}>
+                            {slot && (
+                              <>
+                                <div style={{ width: 24, height: 24, borderRadius: 2, background: getBlockColor(slot.blockType),
+                                  boxShadow: 'inset -1px -1px 0 rgba(0,0,0,0.3), inset 1px 1px 0 rgba(255,255,255,0.1)' }} />
+                                {slot.count > 1 && <div style={{ position: 'absolute', bottom: 1, right: 3, fontSize: 9, color: 'white', textShadow: '0 1px 2px #000', fontWeight: 600 }}>{slot.count}</div>}
+                              </>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ))}
+                </div>
+                {/* Arrow */}
+                <div style={{ color: 'rgba(255,255,255,0.3)', fontSize: 20 }}>&#x2192;</div>
+                {/* Result slot */}
+                <div onClick={() => {
+                  const inv = gameRef.current?.player.inventory;
+                  if (!inv) return;
+                  const result = inv.clickSlot(heldItem, 'result', 0);
+                  if (result.changed) {
+                    setHeldItem(result.newHeld);
+                    setCraftSnapshot([...inv.craftGrid]);
+                    setCraftResult(inv.craftResult ? { ...inv.craftResult } : null);
+                    setInvSnapshot([...inv.slots]);
+                    Audio.playClick();
+                  }
+                }} style={{
+                  width: 44, height: 44, borderRadius: 4,
+                  border: craftResult ? '2px solid rgba(255,200,50,0.5)' : '1px solid rgba(255,255,255,0.1)',
+                  background: craftResult ? 'rgba(255,200,50,0.08)' : 'rgba(0,0,0,0.3)',
+                  display: 'flex', alignItems: 'center', justifyContent: 'center',
+                  cursor: craftResult ? 'pointer' : 'default', position: 'relative',
+                }}>
+                  {craftResult && (
+                    <>
+                      <div style={{ width: 28, height: 28, borderRadius: 2, background: getBlockColor(craftResult.blockType),
+                        boxShadow: 'inset -1px -1px 0 rgba(0,0,0,0.3), inset 1px 1px 0 rgba(255,255,255,0.1)' }} />
+                      <div style={{ position: 'absolute', bottom: 1, right: 3, fontSize: 10, color: 'white', textShadow: '0 1px 2px #000', fontWeight: 600 }}>{craftResult.count}</div>
+                    </>
+                  )}
+                </div>
+              </div>
+              {/* Held item indicator */}
+              {heldItem && (
+                <div style={{ marginTop: 16, color: 'rgba(255,255,255,0.5)', fontSize: 11, display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <div style={{ width: 16, height: 16, borderRadius: 2, background: getBlockColor(heldItem.blockType) }} />
+                  {BLOCK_NAMES[heldItem.blockType] || 'Block'} x{heldItem.count}
+                </div>
+              )}
+              <div style={{ marginTop: 12, color: 'rgba(255,255,255,0.2)', fontSize: 10 }}>Press E to close</div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Hotbar */}
-      {locked && (
+      {locked && !inventoryOpen && (
         <div style={{
           position: 'fixed',
           bottom: 20,
@@ -739,52 +1123,40 @@ export default function Game() {
           pointerEvents: 'none',
           zIndex: 10,
         }}>
-          {HOTBAR_BLOCKS.map((block, i) => (
-            <div key={i} style={{
-              width: 44,
-              height: 44,
-              border: i === selectedSlot ? '2px solid white' : '2px solid rgba(255,255,255,0.15)',
-              borderRadius: 3,
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              position: 'relative',
-              background: i === selectedSlot ? 'rgba(255,255,255,0.1)' : 'transparent',
-            }}>
-              <div style={{
-                width: 28,
-                height: 28,
-                borderRadius: 2,
-                background: getBlockColor(block),
-                boxShadow: 'inset -2px -2px 0 rgba(0,0,0,0.3), inset 2px 2px 0 rgba(255,255,255,0.15)',
-              }} />
-              {/* Inventory count */}
-              {!flyMode && (inventoryCounts[block] || 0) > 0 && (
-                <div style={{
-                  position: 'absolute',
-                  top: 2,
-                  right: 4,
-                  fontSize: 10,
-                  fontWeight: 600,
-                  color: 'white',
-                  textShadow: '0 1px 2px rgba(0,0,0,0.9)',
-                  lineHeight: 1,
-                }}>
-                  {inventoryCounts[block]}
-                </div>
-              )}
-              <div style={{
-                position: 'absolute',
-                bottom: -16,
-                fontSize: 9,
-                color: i === selectedSlot ? 'white' : 'rgba(255,255,255,0.4)',
-                whiteSpace: 'nowrap',
-                textShadow: '0 1px 2px rgba(0,0,0,0.8)',
+          {Array.from({ length: 9 }, (_, i) => {
+            const slot = invSnapshot[i];
+            const block = slot?.blockType ?? BlockType.Air;
+            return (
+              <div key={i} style={{
+                width: 44, height: 44,
+                border: i === selectedSlot ? '2px solid white' : '2px solid rgba(255,255,255,0.15)',
+                borderRadius: 3,
+                display: 'flex', alignItems: 'center', justifyContent: 'center',
+                position: 'relative',
+                background: i === selectedSlot ? 'rgba(255,255,255,0.1)' : 'transparent',
               }}>
-                {BLOCK_NAMES[block] || ''}
+                {slot && (
+                  <div style={{
+                    width: 28, height: 28, borderRadius: 2,
+                    background: getBlockColor(block),
+                    boxShadow: 'inset -2px -2px 0 rgba(0,0,0,0.3), inset 2px 2px 0 rgba(255,255,255,0.15)',
+                  }} />
+                )}
+                {slot && !flyMode && slot.count > 0 && (
+                  <div style={{
+                    position: 'absolute', top: 2, right: 4,
+                    fontSize: 10, fontWeight: 600, color: 'white',
+                    textShadow: '0 1px 2px rgba(0,0,0,0.9)', lineHeight: 1,
+                  }}>{slot.count}</div>
+                )}
+                <div style={{
+                  position: 'absolute', bottom: -16, fontSize: 9,
+                  color: i === selectedSlot ? 'white' : 'rgba(255,255,255,0.4)',
+                  whiteSpace: 'nowrap', textShadow: '0 1px 2px rgba(0,0,0,0.8)',
+                }}>{slot ? (BLOCK_NAMES[block] || '') : ''}</div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 

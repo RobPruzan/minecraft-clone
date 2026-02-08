@@ -14,19 +14,72 @@ const bufferCache = new Map<string, AudioBuffer | null>();
 const loadPromises = new Map<string, Promise<AudioBuffer | null>>();
 
 // Sound file paths - place .ogg files in /public/sounds/
-const SOUND_FILES = {
+// Sounds with multiple variants use arrays for random selection
+const SOUND_FILES: Record<string, string> = {
   break: '/sounds/break.ogg',
+  break1: '/sounds/break1.ogg',
+  break2: '/sounds/break2.ogg',
+  break3: '/sounds/break3.ogg',
+  break4: '/sounds/break4.ogg',
   place: '/sounds/place.ogg',
+  place1: '/sounds/place1.ogg',
+  place2: '/sounds/place2.ogg',
+  place3: '/sounds/place3.ogg',
   step: '/sounds/step.ogg',
+  step1: '/sounds/step1.ogg',
+  step2: '/sounds/step2.ogg',
+  step3: '/sounds/step3.ogg',
+  step4: '/sounds/step4.ogg',
   jump: '/sounds/jump.ogg',
   hurt: '/sounds/hurt.ogg',
+  hurt1: '/sounds/hurt1.ogg',
+  hurt2: '/sounds/hurt2.ogg',
+  hurt3: '/sounds/hurt3.ogg',
+  hit: '/sounds/hit.ogg',
   pickup: '/sounds/pickup.ogg',
   explode: '/sounds/explode.ogg',
+  explode1: '/sounds/explode1.ogg',
+  explode2: '/sounds/explode2.ogg',
+  explode3: '/sounds/explode3.ogg',
   portal: '/sounds/portal.ogg',
   zombie: '/sounds/zombie.ogg',
+  zombie1: '/sounds/zombie1.ogg',
+  zombie2: '/sounds/zombie2.ogg',
+  zombie3: '/sounds/zombie3.ogg',
+  zombiehurt: '/sounds/zombiehurt.ogg',
+  zombiedeath: '/sounds/zombiedeath.ogg',
   creeper: '/sounds/creeper.ogg',
+  creepersay: '/sounds/creepersay.ogg',
+  creeperdeath: '/sounds/creeperdeath.ogg',
   pig: '/sounds/pig.ogg',
+  pig1: '/sounds/pig1.ogg',
+  pig2: '/sounds/pig2.ogg',
+  pig3: '/sounds/pig3.ogg',
+  pigdeath: '/sounds/pigdeath.ogg',
+  glass: '/sounds/glass.ogg',
+  fallbig: '/sounds/fallbig.ogg',
+  fallsmall: '/sounds/fallsmall.ogg',
+  orb: '/sounds/orb.ogg',
+  levelup: '/sounds/levelup.ogg',
+  click: '/sounds/click.ogg',
+  splash: '/sounds/splash.ogg',
+  lava: '/sounds/lava.ogg',
+  lavapop: '/sounds/lavapop.ogg',
+  fire: '/sounds/fire.ogg',
+  fizz: '/sounds/fizz.ogg',
+  ghast: '/sounds/ghast.ogg',
+  skeleton: '/sounds/skeleton.ogg',
+  spider: '/sounds/spider.ogg',
+  enderman: '/sounds/enderman.ogg',
 };
+
+// Pick a random variant from available keys
+function pickVariant(base: string, maxVariants: number): string {
+  const idx = Math.floor(Math.random() * maxVariants) + 1;
+  const key = `${base}${idx}`;
+  if (bufferCache.has(SOUND_FILES[key]) && bufferCache.get(SOUND_FILES[key])) return key;
+  return base; // fallback to base
+}
 
 function getCtx(): AudioContext {
   if (!ctx) {
@@ -87,14 +140,14 @@ function playBuffer(buffer: AudioBuffer, volume = 1, pitchVariance = 0): void {
 }
 
 // Try to play a real sound, return true if it played
-function tryPlayReal(key: keyof typeof SOUND_FILES, volume = 1, pitchVariance = 0.1): boolean {
+function tryPlayReal(key: string, volume = 1, pitchVariance = 0.1): boolean {
   const path = SOUND_FILES[key];
+  if (!path) return false;
   const buffer = bufferCache.get(path);
   if (buffer) {
     playBuffer(buffer, volume, pitchVariance);
     return true;
   }
-  // Trigger async load for next time
   loadSound(path);
   return false;
 }
@@ -137,7 +190,7 @@ function tone(ac: AudioContext, freq: number, duration: number, gain: number, ty
 // ---- Public API: each tries real file first, then procedural ----
 
 export function playBlockBreak(): void {
-  if (tryPlayReal('break', 0.7, 0.15)) return;
+  if (tryPlayReal(pickVariant('break', 4), 0.7, 0.15)) return;
   const ac = getCtx();
   noise(ac, 0.15, 0.4, 800, 1.5, sfxGain!);
   noise(ac, 0.08, 0.3, 2000, 2, sfxGain!);
@@ -145,7 +198,7 @@ export function playBlockBreak(): void {
 }
 
 export function playBlockPlace(): void {
-  if (tryPlayReal('place', 0.7, 0.15)) return;
+  if (tryPlayReal(pickVariant('place', 3), 0.7, 0.15)) return;
   const ac = getCtx();
   tone(ac, 200, 0.12, 0.25, 'sine', sfxGain!, 0.005);
   tone(ac, 400, 0.06, 0.1, 'triangle', sfxGain!, 0.005);
@@ -153,7 +206,7 @@ export function playBlockPlace(): void {
 }
 
 export function playFootstep(): void {
-  if (tryPlayReal('step', 0.4, 0.2)) return;
+  if (tryPlayReal(pickVariant('step', 4), 0.4, 0.2)) return;
   const ac = getCtx();
   noise(ac, 0.04, 0.08, 300 + Math.random() * 200, 3, sfxGain!);
   tone(ac, 100 + Math.random() * 40, 0.05, 0.05, 'sine', sfxGain!, 0.003);
@@ -167,7 +220,7 @@ export function playJump(): void {
 }
 
 export function playHurt(): void {
-  if (tryPlayReal('hurt', 0.8)) return;
+  if (tryPlayReal('hurt', 0.8, 0.1)) return;
   const ac = getCtx();
   const osc = ac.createOscillator();
   osc.type = 'sawtooth';
@@ -200,7 +253,7 @@ export function playItemPickup(): void {
 }
 
 export function playExplosion(): void {
-  if (tryPlayReal('explode', 0.9)) return;
+  if (tryPlayReal(pickVariant('explode', 3), 0.9)) return;
   const ac = getCtx();
   noise(ac, 0.5, 0.5, 200, 0.5, sfxGain!);
   noise(ac, 0.3, 0.4, 80, 1, sfxGain!);
@@ -208,7 +261,7 @@ export function playExplosion(): void {
 }
 
 export function playZombieGroan(): void {
-  if (tryPlayReal('zombie', 0.5, 0.15)) return;
+  if (tryPlayReal(pickVariant('zombie', 3), 0.5, 0.15)) return;
   const ac = getCtx();
   const osc = ac.createOscillator();
   osc.type = 'sawtooth';
@@ -259,7 +312,7 @@ export function playCreeperHiss(): void {
 }
 
 export function playPigOink(): void {
-  if (tryPlayReal('pig', 0.5, 0.2)) return;
+  if (tryPlayReal(pickVariant('pig', 3), 0.5, 0.2)) return;
   const ac = getCtx();
   const osc = ac.createOscillator();
   osc.type = 'triangle';
@@ -283,6 +336,47 @@ export function playPortal(): void {
   tone(ac, 200, 0.6, 0.1, 'sine', sfxGain!, 0.05);
   tone(ac, 300, 0.5, 0.08, 'sine', sfxGain!, 0.1);
   tone(ac, 450, 0.4, 0.06, 'sine', sfxGain!, 0.15);
+}
+
+// Additional sound effects
+export function playMobDeath(mobType: string): void {
+  tryPlayReal(`${mobType}death`, 0.6) || tryPlayReal(mobType, 0.6, 0.3);
+}
+
+export function playMobHurt(mobType: string): void {
+  tryPlayReal(`${mobType}hurt`, 0.5) || tryPlayReal(mobType, 0.5, 0.2);
+}
+
+export function playHitEntity(): void {
+  tryPlayReal('hit', 0.5);
+}
+
+export function playFallDamage(big: boolean): void {
+  tryPlayReal(big ? 'fallbig' : 'fallsmall', 0.7);
+}
+
+export function playOrb(): void {
+  tryPlayReal('orb', 0.4, 0.15);
+}
+
+export function playLevelUp(): void {
+  tryPlayReal('levelup', 0.6);
+}
+
+export function playClick(): void {
+  tryPlayReal('click', 0.5);
+}
+
+export function playSplash(): void {
+  tryPlayReal('splash', 0.6);
+}
+
+export function playGlassBreak(): void {
+  tryPlayReal('glass', 0.7, 0.1);
+}
+
+export function playFizz(): void {
+  tryPlayReal('fizz', 0.4);
 }
 
 // ---- Music ----
@@ -351,17 +445,33 @@ export function startMusic(): void {
   if (musicPlaying) return;
   musicPlaying = true;
 
-  // Try to play real music file first
   const audio = new Audio('/sounds/music.ogg');
   audio.volume = 0.3;
   audio.loop = true;
-  audio.play().then(() => {
-    musicElement = audio;
-  }).catch(() => {
-    // No music file found, use generative piano
+
+  const tryPlay = () => {
+    if (!musicPlaying) return;
+    audio.play().then(() => {
+      musicElement = audio;
+    }).catch(() => {
+      const ac = getCtx();
+      scheduleMusicalPhrase(ac);
+    });
+  };
+
+  audio.addEventListener('error', () => {
+    if (!musicPlaying) return;
     const ac = getCtx();
     scheduleMusicalPhrase(ac);
-  });
+  }, { once: true });
+
+  // If already loaded (cached), play immediately
+  if (audio.readyState >= 3) {
+    tryPlay();
+  } else {
+    audio.addEventListener('canplaythrough', tryPlay, { once: true });
+    audio.load();
+  }
 }
 
 export function stopMusic(): void {

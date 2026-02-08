@@ -205,8 +205,230 @@ export class World {
       }
     }
 
+    // Structures - villages and isolated buildings
+    const structNoise = this.noise2D(cx * 0.7 + 1000, cz * 0.7 + 1000);
+    const villageNoise = this.noise2D(cx * 0.15 + 2000, cz * 0.15 + 2000);
+
+    if (villageNoise > 0.55) {
+      // Village! Place multiple buildings
+      const buildingCount = 2 + Math.floor(Math.abs(this.noise2D(cx * 2.1, cz * 2.1)) * 4);
+      const positions: [number, number][] = [];
+
+      for (let b = 0; b < buildingCount; b++) {
+        const bx = 1 + Math.floor(Math.abs(this.noise2D(cx * 4.1 + b * 7.3, cz * 4.1 + b * 3.7)) * (CHUNK_SIZE - 8));
+        const bz = 1 + Math.floor(Math.abs(this.noise2D(cx * 4.7 + b * 5.1, cz * 4.7 + b * 9.3)) * (CHUNK_SIZE - 8));
+        if (bx >= CHUNK_SIZE - 6 || bz >= CHUNK_SIZE - 6) continue;
+
+        // Check not too close to other buildings
+        const tooClose = positions.some(([px, pz]) => Math.abs(px - bx) < 6 && Math.abs(pz - bz) < 6);
+        if (tooClose) continue;
+
+        const bheight = this.getHeight(wx0 + bx, wz0 + bz);
+        if (bheight <= WATER_LEVEL + 3) continue;
+
+        positions.push([bx, bz]);
+        const btype = Math.floor(Math.abs(this.noise2D(cx * 6.3 + b * 2.9, cz * 6.3 + b * 4.1)) * 5);
+
+        // Flatten ground around building
+        for (let dx = -1; dx < 7; dx++) {
+          for (let dz = -1; dz < 7; dz++) {
+            const fx = bx + dx, fz = bz + dz;
+            if (fx >= 0 && fx < CHUNK_SIZE && fz >= 0 && fz < CHUNK_SIZE) {
+              chunk.setBlock(fx, bheight, fz, BlockType.Grass);
+              // Clear trees/blocks above
+              for (let fy = bheight + 1; fy < bheight + 10; fy++) {
+                if (chunk.getBlock(fx, fy, fz) !== BlockType.Air) {
+                  chunk.setBlock(fx, fy, fz, BlockType.Air);
+                }
+              }
+            }
+          }
+        }
+
+        // Place path (dirt) connecting buildings
+        if (positions.length > 1) {
+          const [prevX, prevZ] = positions[positions.length - 2];
+          const steps = Math.max(Math.abs(bx - prevX), Math.abs(bz - prevZ));
+          for (let s = 0; s <= steps; s++) {
+            const px = Math.round(prevX + (bx - prevX) * s / steps);
+            const pz = Math.round(prevZ + (bz - prevZ) * s / steps);
+            if (px >= 0 && px < CHUNK_SIZE && pz >= 0 && pz < CHUNK_SIZE) {
+              const ph = this.getHeight(wx0 + px, wz0 + pz);
+              chunk.setBlock(px, ph, pz, BlockType.Gravel);
+              if (px + 1 < CHUNK_SIZE) chunk.setBlock(px + 1, ph, pz, BlockType.Gravel);
+            }
+          }
+        }
+
+        if (btype === 0 || btype === 1) {
+          this.placeHouse(chunk, bx, bheight + 1, bz);
+        } else if (btype === 2) {
+          this.placeTower(chunk, bx, bheight + 1, bz);
+        } else if (btype === 3) {
+          this.placeWell(chunk, bx, bheight, bz);
+        } else {
+          // Small garden/farm
+          for (let dx = 0; dx < 4; dx++) {
+            for (let dz = 0; dz < 4; dz++) {
+              if (bx + dx < CHUNK_SIZE && bz + dz < CHUNK_SIZE) {
+                chunk.setBlock(bx + dx, bheight, bz + dz, BlockType.Dirt);
+              }
+            }
+          }
+          // Fence posts
+          chunk.setBlock(bx, bheight + 1, bz, BlockType.OakLog);
+          chunk.setBlock(bx + 3, bheight + 1, bz, BlockType.OakLog);
+          chunk.setBlock(bx, bheight + 1, bz + 3, BlockType.OakLog);
+          chunk.setBlock(bx + 3, bheight + 1, bz + 3, BlockType.OakLog);
+        }
+      }
+    } else if (structNoise > 0.65) {
+      // Isolated structure
+      const sx = 4 + Math.floor(Math.abs(this.noise2D(cx * 3.1, cz * 3.1)) * 8);
+      const sz = 4 + Math.floor(Math.abs(this.noise2D(cx * 3.7, cz * 3.7)) * 8);
+      const sheight = this.getHeight(wx0 + sx, wz0 + sz);
+      if (sheight > WATER_LEVEL + 3 && sx < CHUNK_SIZE - 6 && sz < CHUNK_SIZE - 6) {
+        const structType = Math.floor(Math.abs(this.noise2D(cx * 5.3, cz * 5.3)) * 4);
+        if (structType === 0) {
+          this.placeHouse(chunk, sx, sheight + 1, sz);
+        } else if (structType === 1) {
+          this.placeTower(chunk, sx, sheight + 1, sz);
+        } else if (structType === 2) {
+          this.placeWell(chunk, sx, sheight, sz);
+        } else {
+          this.placeRuin(chunk, sx, sheight + 1, sz);
+        }
+      }
+    }
+
     this.chunks.set(World.key(cx, cz), chunk);
     return chunk;
+  }
+
+  private placeHouse(chunk: Chunk, x: number, y: number, z: number): void {
+    const w = 5, d = 5, h = 4;
+    // Foundation and floor
+    for (let dx = 0; dx < w; dx++) {
+      for (let dz = 0; dz < d; dz++) {
+        chunk.setBlock(x + dx, y - 1, z + dz, BlockType.Cobblestone);
+        chunk.setBlock(x + dx, y, z + dz, BlockType.OakPlanks);
+      }
+    }
+    // Walls
+    for (let dy = 1; dy < h; dy++) {
+      for (let dx = 0; dx < w; dx++) {
+        for (let dz = 0; dz < d; dz++) {
+          const isWall = dx === 0 || dx === w - 1 || dz === 0 || dz === d - 1;
+          if (isWall) {
+            // Door opening
+            if (dx === 2 && dz === 0 && dy < 3) continue;
+            // Window
+            if (dy === 2 && ((dx === 2 && dz === d - 1) || (dz === 2 && (dx === 0 || dx === w - 1)))) {
+              chunk.setBlock(x + dx, y + dy, z + dz, BlockType.Glass);
+              continue;
+            }
+            chunk.setBlock(x + dx, y + dy, z + dz, BlockType.OakPlanks);
+          } else {
+            // Clear interior
+            chunk.setBlock(x + dx, y + dy, z + dz, BlockType.Air);
+          }
+        }
+      }
+    }
+    // Roof (pyramid-ish)
+    for (let dx = -1; dx <= w; dx++) {
+      for (let dz = -1; dz <= d; dz++) {
+        if (x + dx >= 0 && x + dx < CHUNK_SIZE && z + dz >= 0 && z + dz < CHUNK_SIZE) {
+          chunk.setBlock(x + dx, y + h, z + dz, BlockType.OakLog);
+        }
+      }
+    }
+    for (let dx = 0; dx < w; dx++) {
+      for (let dz = 0; dz < d; dz++) {
+        chunk.setBlock(x + dx, y + h + 1, z + dz, BlockType.OakLog);
+      }
+    }
+    // Light inside
+    chunk.setBlock(x + 2, y + 3, z + 2, BlockType.Glowstone);
+  }
+
+  private placeTower(chunk: Chunk, x: number, y: number, z: number): void {
+    const size = 3, height = 8;
+    for (let dy = 0; dy < height; dy++) {
+      for (let dx = 0; dx < size; dx++) {
+        for (let dz = 0; dz < size; dz++) {
+          const isWall = dx === 0 || dx === size - 1 || dz === 0 || dz === size - 1;
+          if (isWall) {
+            // Door at bottom
+            if (dx === 1 && dz === 0 && dy < 2) continue;
+            chunk.setBlock(x + dx, y + dy, z + dz, BlockType.Cobblestone);
+          } else {
+            chunk.setBlock(x + dx, y + dy, z + dz, BlockType.Air);
+          }
+        }
+      }
+    }
+    // Battlements on top
+    for (let dx = -1; dx <= size; dx++) {
+      for (let dz = -1; dz <= size; dz++) {
+        if (x + dx >= 0 && x + dx < CHUNK_SIZE && z + dz >= 0 && z + dz < CHUNK_SIZE) {
+          chunk.setBlock(x + dx, y + height, z + dz, BlockType.Cobblestone);
+          // Crenellations
+          if ((dx + dz) % 2 === 0 && (dx === -1 || dx === size || dz === -1 || dz === size)) {
+            chunk.setBlock(x + dx, y + height + 1, z + dz, BlockType.Cobblestone);
+          }
+        }
+      }
+    }
+    // Light on top
+    chunk.setBlock(x + 1, y + height + 1, z + 1, BlockType.Glowstone);
+  }
+
+  private placeWell(chunk: Chunk, x: number, y: number, z: number): void {
+    // Dig down
+    for (let dy = -3; dy <= 0; dy++) {
+      for (let dx = 0; dx < 3; dx++) {
+        for (let dz = 0; dz < 3; dz++) {
+          if (dx === 0 || dx === 2 || dz === 0 || dz === 2) {
+            chunk.setBlock(x + dx, y + dy, z + dz, BlockType.Cobblestone);
+          } else {
+            chunk.setBlock(x + dx, y + dy, z + dz, dy < 0 ? BlockType.Water : BlockType.Air);
+          }
+        }
+      }
+    }
+    // Posts and roof
+    chunk.setBlock(x, y + 1, z, BlockType.OakLog);
+    chunk.setBlock(x + 2, y + 1, z, BlockType.OakLog);
+    chunk.setBlock(x, y + 1, z + 2, BlockType.OakLog);
+    chunk.setBlock(x + 2, y + 1, z + 2, BlockType.OakLog);
+    for (let dx = 0; dx < 3; dx++) {
+      for (let dz = 0; dz < 3; dz++) {
+        chunk.setBlock(x + dx, y + 2, z + dz, BlockType.OakPlanks);
+      }
+    }
+  }
+
+  private placeRuin(chunk: Chunk, x: number, y: number, z: number): void {
+    const w = 4 + Math.floor(Math.abs(this.treeNoise(x, z)) * 3);
+    const d = 4 + Math.floor(Math.abs(this.treeNoise(z, x)) * 3);
+    for (let dx = 0; dx < w; dx++) {
+      for (let dz = 0; dz < d; dz++) {
+        if (x + dx >= CHUNK_SIZE || z + dz >= CHUNK_SIZE) continue;
+        const isWall = dx === 0 || dx === w - 1 || dz === 0 || dz === d - 1;
+        if (!isWall) continue;
+        // Broken walls - random height
+        const wallH = 1 + Math.floor(Math.abs(this.noise2D((x + dx) * 2.3, (z + dz) * 2.3)) * 4);
+        for (let dy = 0; dy < wallH; dy++) {
+          // Random gaps
+          if (this.noise2D((x + dx) * 5.0 + dy, (z + dz) * 5.0) > 0.3) {
+            chunk.setBlock(x + dx, y + dy, z + dz, BlockType.Cobblestone);
+          }
+        }
+        // Mossy floor
+        chunk.setBlock(x + dx, y - 1, z + dz, BlockType.Cobblestone);
+      }
+    }
   }
 
   private generateNetherChunk(cx: number, cz: number): Chunk {

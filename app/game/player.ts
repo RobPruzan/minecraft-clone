@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { World } from './world';
 import { isSolid, BlockType, CHUNK_HEIGHT } from './voxel';
+import { Inventory } from './inventory';
 
 const GRAVITY = 24;
 const JUMP_VELOCITY = 9;
@@ -30,7 +31,7 @@ export class Player {
   maxHealth = 20;
   hurtTimer = 0;
   invulnTimer = 0;
-  inventory = new Map<number, number>();
+  inventory = new Inventory();
   private spawnPos: THREE.Vector3;
 
   private lastSpacePress = 0;
@@ -42,20 +43,15 @@ export class Player {
   }
 
   addItem(blockType: number, count = 1): void {
-    this.inventory.set(blockType, (this.inventory.get(blockType) || 0) + count);
+    this.inventory.addItem(blockType, count);
   }
 
   removeItem(blockType: number, count = 1): boolean {
-    const current = this.inventory.get(blockType) || 0;
-    if (current < count) return false;
-    const newCount = current - count;
-    if (newCount <= 0) this.inventory.delete(blockType);
-    else this.inventory.set(blockType, newCount);
-    return true;
+    return this.inventory.removeItem(blockType, count);
   }
 
   getItemCount(blockType: number): number {
-    return this.inventory.get(blockType) || 0;
+    return this.inventory.getItemCount(blockType);
   }
 
   takeDamage(amount: number): void {
